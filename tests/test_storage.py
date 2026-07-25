@@ -1,0 +1,128 @@
+"""Behavior tests for durable historical storage."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from ibkr_future_data.models import FutureContract, HistoricalBar
+from ibkr_future_data.storage import HistoricalStorage, RequestKey
+
+from .conftest import FutureContractFactory, HistoricalBarFactory
+
+
+class TestHistoricalStorage:
+    """Verify checkpoint and Parquet behavior through the public interface."""
+
+    def test_completed_request_is_resumable(self, tmp_path: Path) -> None:
+        """A request becomes skippable only after completion."""
+        storage = HistoricalStorage(tmp_path)
+        key = RequestKey(
+            con_id=123,
+            end=datetime(2026, 1, 2, tzinfo=UTC),
+            duration="1 D",
+            bar_size="1 min",
+            what_to_show="TRADES",
+            use_rth=False,
+        )
+
+        storage.begin_request(key)
+        assert storage.is_request_complete(key) is False
+        storage.complete_request(key, 10)
+
+        assert storage.is_request_complete(key) is True
+        storage.close()
+        reopened = HistoricalStorage(tmp_path)
+        assert reopened.is_request_complete(key) is True
+        reopened.close()
+
+    def test_repeated_bar_write_deduplicates_timestamp(self, tmp_path: Path) -> None:
+        """Writing an overlapping chunk preserves one row per timestamp."""
+        contract: FutureContract = FutureContractFactory(con_id=1000, local_symbol="ESM6")
+        first: HistoricalBar = HistoricalBarFactory(con_id=contract.con_id)
+        second: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=first.timestamp + timedelta(minutes=1),
+        )
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(contract)
+
+        assert storage.write_bars(contract, [first, second]) == 2
+        assert storage.write_bars(contract, [first]) == 0
+
+        partition = tmp_path / "raw" / "ES" / "ESM6" / "2026" / "06.parquet"
+        table = pq.read_table(partition)
+        assert table.schema.names == [
+            "con_id",
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "wap",
+            "bar_count",
+        ]
+        assert table.to_pylist() == [
+            {
+                "con_id": 1000,
+                "timestamp": first.timestamp,
+                "open": 5300.0,
+                "high": 5302.0,
+                "low": 5299.0,
+                "close": 5301.0,
+                "volume": 100,
+                "wap": 5300.5,
+                "bar_count": 42,
+            },
+            {
+                "con_id": 1000,
+                "timestamp": second.timestamp,
+                "open": 5300.0,
+                "high": 5302.0,
+                "low": 5299.0,
+                "close": 5301.0,
+                "volume": 100,
+                "wap": 5300.5,
+                "bar_count": 42,
+            },
+        ]
+        coverage = storage.coverage(contract.con_id)
+        assert coverage.bar_count == 2
+        assert coverage.earliest == first.timestamp
+        assert coverage.latest == second.timestamp
+        storage.close()
+
+    def test_failed_request_is_not_complete(self, tmp_path: Path) -> None:
+        """A failed attempt remains eligible for a resumed run."""
+        storage = HistoricalStorage(tmp_path)
+        key = RequestKey(
+            con_id=321,
+            end=datetime(2026, 2, 3, tzinfo=UTC),
+            duration="1 D",
+            bar_size="1 min",
+            what_to_show="TRADES",
+            use_rth=False,
+        )
+        storage.begin_request(key)
+        storage.fail_request(key, 162, "temporary HMDS failure")
+
+        assert storage.is_request_complete(key) is False
+        storage.close()
+
+    def test_bar_for_another_contract_is_rejected(self, tmp_path: Path) -> None:
+        """Storage refuses to place a bar under the wrong contract."""
+        contract: FutureContract = FutureContractFactory(con_id=1000)
+        wrong_bar: HistoricalBar = HistoricalBarFactory(con_id=2000)
+        storage = HistoricalStorage(tmp_path)
+
+        try:
+            storage.write_bars(contract, [wrong_bar])
+        except ValueError as exc:
+            assert "does not match" in str(exc)
+        else:
+            raise AssertionError("Expected mismatched con_id to fail")
+        finally:
+            storage.close()

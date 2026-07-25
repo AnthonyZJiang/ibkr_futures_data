@@ -1,0 +1,398 @@
+"""Durable checkpoints and atomic Parquet storage."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .models import FutureContract, HistoricalBar
+
+BAR_SCHEMA = pa.schema(
+    [
+        pa.field("con_id", pa.int64(), nullable=False),
+        pa.field("timestamp", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("open", pa.float64(), nullable=False),
+        pa.field("high", pa.float64(), nullable=False),
+        pa.field("low", pa.float64(), nullable=False),
+        pa.field("close", pa.float64(), nullable=False),
+        pa.field("volume", pa.int64(), nullable=False),
+        pa.field("wap", pa.float64(), nullable=False),
+        pa.field("bar_count", pa.int32(), nullable=False),
+    ]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestKey:
+    """Stable identity for one historical data request."""
+
+    con_id: int
+    end: datetime
+    duration: str
+    bar_size: str
+    what_to_show: str
+    use_rth: bool
+
+    @property
+    def end_iso(self) -> str:
+        """Return the request end normalized to an ISO UTC string."""
+        return self.end.astimezone(UTC).isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCoverage:
+    """Persisted bar coverage for a contract."""
+
+    bar_count: int
+    earliest: datetime | None
+    latest: datetime | None
+
+
+class HistoricalStorage:
+    """Persist request state in SQLite and bars in Parquet."""
+
+    def __init__(self, root: Path) -> None:
+        """Open storage rooted at a data directory.
+
+        Args:
+            root: Data output directory.
+        """
+        self._root = root.expanduser().resolve()
+        self._raw_root = self._root / "raw"
+        self._raw_root.mkdir(parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(self._root / "checkpoints.sqlite3")
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA synchronous=FULL")
+        self._create_schema()
+
+    def close(self) -> None:
+        """Close the checkpoint database."""
+        self._connection.close()
+
+    def register_contract(self, contract: FutureContract) -> None:
+        """Record the canonical metadata for a discovered contract.
+
+        Args:
+            contract: Contract metadata to persist.
+        """
+        self._connection.execute(
+            """
+            INSERT INTO contracts (
+                con_id, symbol, local_symbol, expiry, exchange, currency,
+                multiplier, trading_class, time_zone_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(con_id) DO UPDATE SET
+                symbol=excluded.symbol,
+                local_symbol=excluded.local_symbol,
+                expiry=excluded.expiry,
+                exchange=excluded.exchange,
+                currency=excluded.currency,
+                multiplier=excluded.multiplier,
+                trading_class=excluded.trading_class,
+                time_zone_id=excluded.time_zone_id
+            """,
+            (
+                contract.con_id,
+                contract.symbol,
+                contract.local_symbol,
+                contract.expiry.isoformat(),
+                contract.exchange,
+                contract.currency,
+                contract.multiplier,
+                contract.trading_class,
+                contract.time_zone_id,
+            ),
+        )
+        self._connection.commit()
+
+    def is_request_complete(self, key: RequestKey) -> bool:
+        """Return whether a request has already been persisted successfully.
+
+        Args:
+            key: Historical request identity.
+
+        Returns:
+            True only for a completed request.
+        """
+        row = self._connection.execute(
+            """
+            SELECT status FROM requests
+            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
+              AND what_to_show=? AND use_rth=?
+            """,
+            self._key_parameters(key),
+        ).fetchone()
+        return row is not None and row[0] == "complete"
+
+    def begin_request(self, key: RequestKey) -> None:
+        """Mark a request as running before contacting IBKR.
+
+        Args:
+            key: Historical request identity.
+        """
+        now = datetime.now(UTC).isoformat()
+        self._connection.execute(
+            """
+            INSERT INTO requests (
+                con_id, end_time, duration, bar_size, what_to_show, use_rth,
+                status, attempts, updated_at, error_code, error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, 'running', 1, ?, NULL, NULL)
+            ON CONFLICT(con_id, end_time, duration, bar_size, what_to_show, use_rth)
+            DO UPDATE SET
+                status='running',
+                attempts=requests.attempts + 1,
+                updated_at=excluded.updated_at,
+                error_code=NULL,
+                error_message=NULL
+            """,
+            (*self._key_parameters(key), now),
+        )
+        self._connection.commit()
+
+    def complete_request(self, key: RequestKey, bar_count: int) -> None:
+        """Mark a request complete after its bars are durable.
+
+        Args:
+            key: Historical request identity.
+            bar_count: Number of bars returned by IBKR.
+        """
+        self._connection.execute(
+            """
+            UPDATE requests
+            SET status='complete', bar_count=?, updated_at=?
+            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
+              AND what_to_show=? AND use_rth=?
+            """,
+            (
+                bar_count,
+                datetime.now(UTC).isoformat(),
+                *self._key_parameters(key),
+            ),
+        )
+        self._connection.commit()
+
+    def fail_request(
+        self,
+        key: RequestKey,
+        error_code: int | None,
+        error_message: str,
+    ) -> None:
+        """Record a terminal or retryable request failure.
+
+        Args:
+            key: Historical request identity.
+            error_code: IBKR error code, if available.
+            error_message: Failure description.
+        """
+        self._connection.execute(
+            """
+            UPDATE requests
+            SET status='failed', error_code=?, error_message=?, updated_at=?
+            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
+              AND what_to_show=? AND use_rth=?
+            """,
+            (
+                error_code,
+                error_message,
+                datetime.now(UTC).isoformat(),
+                *self._key_parameters(key),
+            ),
+        )
+        self._connection.commit()
+
+    def write_bars(
+        self,
+        contract: FutureContract,
+        bars: Iterable[HistoricalBar],
+    ) -> int:
+        """Merge bars into monthly Parquet partitions atomically.
+
+        Args:
+            contract: Owning futures contract.
+            bars: Normalized bars to persist.
+
+        Returns:
+            Number of timestamps not already present.
+        """
+        grouped: dict[tuple[int, int], list[HistoricalBar]] = defaultdict(list)
+        for bar in bars:
+            if bar.con_id != contract.con_id:
+                raise ValueError("bar con_id does not match contract")
+            grouped[(bar.timestamp.year, bar.timestamp.month)].append(bar)
+
+        inserted = 0
+        for (year, month), monthly_bars in grouped.items():
+            path = self._partition_path(contract, year, month)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing = self._read_partition(path)
+            merged = {bar.timestamp: bar for bar in existing}
+            before = len(merged)
+            merged.update({bar.timestamp: bar for bar in monthly_bars})
+            inserted += len(merged) - before
+            ordered = sorted(merged.values(), key=lambda bar: bar.timestamp)
+            table = self._to_table(ordered)
+            temporary = path.with_suffix(f"{path.suffix}.tmp")
+            pq.write_table(table, temporary, compression="zstd")
+            os.replace(temporary, path)
+
+        if grouped:
+            self._update_coverage(contract.con_id, inserted, grouped)
+        return inserted
+
+    def coverage(self, con_id: int) -> StoredCoverage:
+        """Return persisted coverage metadata for a contract.
+
+        Args:
+            con_id: IBKR contract identifier.
+
+        Returns:
+            Stored bar count and timestamp range.
+        """
+        row = self._connection.execute(
+            "SELECT bar_count, earliest, latest FROM coverage WHERE con_id=?",
+            (con_id,),
+        ).fetchone()
+        if row is None:
+            return StoredCoverage(0, None, None)
+        return StoredCoverage(
+            bar_count=int(row[0]),
+            earliest=datetime.fromisoformat(row[1]) if row[1] else None,
+            latest=datetime.fromisoformat(row[2]) if row[2] else None,
+        )
+
+    def _create_schema(self) -> None:
+        """Create checkpoint tables when absent."""
+        self._connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS contracts (
+                con_id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                local_symbol TEXT NOT NULL,
+                expiry TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                multiplier TEXT NOT NULL,
+                trading_class TEXT NOT NULL,
+                time_zone_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS requests (
+                con_id INTEGER NOT NULL,
+                end_time TEXT NOT NULL,
+                duration TEXT NOT NULL,
+                bar_size TEXT NOT NULL,
+                what_to_show TEXT NOT NULL,
+                use_rth INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                bar_count INTEGER,
+                error_code INTEGER,
+                error_message TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    con_id, end_time, duration, bar_size, what_to_show, use_rth
+                )
+            );
+
+            CREATE TABLE IF NOT EXISTS coverage (
+                con_id INTEGER PRIMARY KEY,
+                bar_count INTEGER NOT NULL,
+                earliest TEXT,
+                latest TEXT
+            );
+            """
+        )
+        self._connection.commit()
+
+    def _key_parameters(self, key: RequestKey) -> tuple[object, ...]:
+        """Return key fields in SQL column order."""
+        return (
+            key.con_id,
+            key.end_iso,
+            key.duration,
+            key.bar_size,
+            key.what_to_show,
+            int(key.use_rth),
+        )
+
+    def _partition_path(self, contract: FutureContract, year: int, month: int) -> Path:
+        """Build the monthly Parquet partition path."""
+        return (
+            self._raw_root
+            / contract.symbol
+            / contract.local_symbol
+            / f"{year:04d}"
+            / f"{month:02d}.parquet"
+        )
+
+    def _read_partition(self, path: Path) -> list[HistoricalBar]:
+        """Read a monthly partition if it already exists."""
+        if not path.exists():
+            return []
+        rows = pq.read_table(path, schema=BAR_SCHEMA).to_pylist()
+        return [
+            HistoricalBar(
+                con_id=int(row["con_id"]),
+                timestamp=row["timestamp"].astimezone(UTC),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=Decimal(int(row["volume"])),
+                wap=Decimal(str(row["wap"])),
+                bar_count=int(row["bar_count"]),
+            )
+            for row in rows
+        ]
+
+    def _to_table(self, bars: list[HistoricalBar]) -> pa.Table:
+        """Convert bars to the stable Parquet schema."""
+        return pa.Table.from_pylist(
+            [
+                {
+                    "con_id": bar.con_id,
+                    "timestamp": bar.timestamp,
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                    "volume": int(bar.volume),
+                    "wap": float(bar.wap),
+                    "bar_count": bar.bar_count,
+                }
+                for bar in bars
+            ],
+            schema=BAR_SCHEMA,
+        )
+
+    def _update_coverage(
+        self,
+        con_id: int,
+        inserted: int,
+        grouped: dict[tuple[int, int], list[HistoricalBar]],
+    ) -> None:
+        """Update aggregate coverage after durable partition writes."""
+        all_bars = [bar for bars in grouped.values() for bar in bars]
+        earliest = min(bar.timestamp for bar in all_bars).isoformat()
+        latest = max(bar.timestamp for bar in all_bars).isoformat()
+        self._connection.execute(
+            """
+            INSERT INTO coverage (con_id, bar_count, earliest, latest)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(con_id) DO UPDATE SET
+                bar_count=coverage.bar_count + excluded.bar_count,
+                earliest=MIN(coverage.earliest, excluded.earliest),
+                latest=MAX(coverage.latest, excluded.latest)
+            """,
+            (con_id, inserted, earliest, latest),
+        )
+        self._connection.commit()

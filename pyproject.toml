@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ibkr-future-data"
+version = "0.1.0"
+description = "Resumable IBKR historical futures data downloader"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ibapi>=9.81.1.post1",
+    "pyarrow>=17",
+]
+
+[project.optional-dependencies]
+visualization = [
+    "matplotlib>=3.11.1",
+]
+dev = [
+    "factory-boy>=3.3",
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "pytest-cov>=6",
+    "pytest-mock>=3.14",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+ibkr-futures-download = "ibkr_future_data.cli:main"
+ibkr-futures-cleanup = "ibkr_future_data.cleanup:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ibkr_future_data"]
+
+[tool.pytest.ini_options]
+addopts = "--cov=ibkr_future_data --cov-report=term-missing --cov-fail-under=80"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["ibkr_future_data"]
+exclude = ["tests"]
+ignore_missing_imports = true
