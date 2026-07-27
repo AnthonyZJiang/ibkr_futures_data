@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from ibkr_future_data.cleanup import InactiveDataCleaner
-from ibkr_future_data.models import FutureContract, HistoricalBar
-from ibkr_future_data.storage import HistoricalStorage, RequestKey
+from ibkr_futures_data.cleanup import InactiveDataCleaner
+from ibkr_futures_data.models import FuturesContract, HistoricalBar
+from ibkr_futures_data.storage import HistoricalStorage, RequestKey
 
-from .conftest import FutureContractFactory, HistoricalBarFactory
+from .conftest import FuturesContractFactory, HistoricalBarFactory
 
 
 class TestInactiveDataCleaner:
@@ -69,7 +69,7 @@ class TestInactiveDataCleaner:
 
     def test_first_registered_contract_uses_derived_prior_quarter(self, tmp_path: Path) -> None:
         """The earliest stored contract does not require prior contract metadata."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=2002,
             local_symbol="ESU4",
             expiry=datetime(2024, 9, 20, 23, 59, tzinfo=UTC),
@@ -95,14 +95,14 @@ class TestInactiveDataCleaner:
     def _create_inactive_history(
         self,
         root: Path,
-    ) -> tuple[RequestKey, RequestKey, FutureContract]:
+    ) -> tuple[RequestKey, RequestKey, FuturesContract]:
         """Create adjacent contracts with one bar outside the overlap."""
-        earlier_contract: FutureContract = FutureContractFactory(
+        earlier_contract: FuturesContract = FuturesContractFactory(
             con_id=2000,
             local_symbol="ESM6",
             expiry=datetime(2026, 6, 19, 23, 59, tzinfo=UTC),
         )
-        later_contract: FutureContract = FutureContractFactory(
+        later_contract: FuturesContract = FuturesContractFactory(
             con_id=2001,
             local_symbol="ESU6",
             expiry=datetime(2026, 9, 18, 23, 59, tzinfo=UTC),

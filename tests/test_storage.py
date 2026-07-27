@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from ibkr_future_data.models import FutureContract, HistoricalBar
-from ibkr_future_data.storage import HistoricalStorage, RequestKey
+from ibkr_futures_data.models import FuturesContract, HistoricalBar
+from ibkr_futures_data.storage import HistoricalStorage, RequestKey
 
-from .conftest import FutureContractFactory, HistoricalBarFactory
+from .conftest import FuturesContractFactory, HistoricalBarFactory
 
 
 class TestHistoricalStorage:
@@ -80,7 +80,7 @@ class TestHistoricalStorage:
 
     def test_repeated_bar_write_deduplicates_timestamp(self, tmp_path: Path) -> None:
         """Writing an overlapping chunk preserves one row per timestamp."""
-        contract: FutureContract = FutureContractFactory(con_id=1000, local_symbol="ESM6")
+        contract: FuturesContract = FuturesContractFactory(con_id=1000, local_symbol="ESM6")
         first: HistoricalBar = HistoricalBarFactory(con_id=contract.con_id)
         second: HistoricalBar = HistoricalBarFactory(
             con_id=contract.con_id,
@@ -156,7 +156,7 @@ class TestHistoricalStorage:
 
     def test_bar_for_another_contract_is_rejected(self, tmp_path: Path) -> None:
         """Storage refuses to place a bar under the wrong contract."""
-        contract: FutureContract = FutureContractFactory(con_id=1000)
+        contract: FuturesContract = FuturesContractFactory(con_id=1000)
         wrong_bar: HistoricalBar = HistoricalBarFactory(con_id=2000)
         storage = HistoricalStorage(tmp_path)
 

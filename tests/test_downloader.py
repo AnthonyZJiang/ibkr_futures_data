@@ -8,13 +8,13 @@ from pathlib import Path
 from ibapi.contract import Contract
 from pytest_mock import MockerFixture
 
-from ibkr_future_data.contracts import ContractDiscovery
-from ibkr_future_data.downloader import DownloadConfig, HistoricalDownloader, RequestPacer
-from ibkr_future_data.ibkr_client import IBKRClient, IBKRRequestError
-from ibkr_future_data.models import FutureContract, HistoricalBar
-from ibkr_future_data.storage import HistoricalStorage, RequestKey
+from ibkr_futures_data.contracts import ContractDiscovery
+from ibkr_futures_data.downloader import DownloadConfig, HistoricalDownloader, RequestPacer
+from ibkr_futures_data.ibkr_client import IBKRClient, IBKRRequestError
+from ibkr_futures_data.models import FuturesContract, HistoricalBar
+from ibkr_futures_data.storage import HistoricalStorage, RequestKey
 
-from .conftest import FutureContractFactory, HistoricalBarFactory
+from .conftest import FuturesContractFactory, HistoricalBarFactory
 
 
 class MockClock:
@@ -82,7 +82,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A contract wholly before the requested range is not contacted."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             local_symbol="ESU4",
             expiry=datetime(2024, 9, 21, 4, 59, 59, tzinfo=UTC),
@@ -112,7 +112,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A contract wholly after the requested range is not contacted."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             local_symbol="ESZ6",
             expiry=datetime(2026, 12, 19, 5, 59, 59, tzinfo=UTC),
@@ -137,13 +137,13 @@ class TestHistoricalDownloader:
         discovery.to_ib_contract.assert_not_called()
         storage.close()
 
-    def test_future_contract_is_skipped_when_end_defaults_to_now(
+    def test_futures_contract_is_skipped_when_end_defaults_to_now(
         self,
         tmp_path: Path,
         mocker: MockerFixture,
     ) -> None:
         """An omitted end bound does not contact contracts inactive as of now."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             local_symbol="ESH0",
             expiry=datetime(2030, 3, 16, 4, 59, 59, tzinfo=UTC),
@@ -175,7 +175,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A second run skips completed chunks and writes no duplicates."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 6, 30, tzinfo=UTC),
         )
@@ -212,7 +212,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A wider end bound fills bars omitted by an earlier partial session."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             local_symbol="ESU6",
             expiry=datetime(2026, 9, 19, 4, 59, 59, tzinfo=UTC),
@@ -263,7 +263,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A transient HMDS error retries and completes the same chunk."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 6, 30, tzinfo=UTC),
         )
@@ -303,7 +303,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """IBKR no-data responses do not terminate the remaining range."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 6, 30, tzinfo=UTC),
         )
@@ -341,12 +341,12 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A later contract includes the two-week roll overlap."""
-        first: FutureContract = FutureContractFactory(
+        first: FuturesContract = FuturesContractFactory(
             con_id=1000,
             symbol="ES",
             expiry=datetime(2026, 6, 20, 4, 59, tzinfo=UTC),
         )
-        second: FutureContract = FutureContractFactory(
+        second: FuturesContract = FuturesContractFactory(
             con_id=1001,
             symbol="ES",
             expiry=datetime(2026, 9, 19, 4, 59, tzinfo=UTC),
@@ -385,7 +385,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A missing prior contract does not expand downloads to global start."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             local_symbol="ESU4",
             expiry=datetime(2024, 9, 21, 4, 59, 59, tzinfo=UTC),
@@ -423,7 +423,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """Daily chunks end at complete Globex sessions rather than midnight."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 3, 20, 4, 59, 59, tzinfo=UTC),
             time_zone_id="America/Chicago",
@@ -460,7 +460,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A bound after the Sunday open is covered by Monday's session."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 3, 20, 4, 59, 59, tzinfo=UTC),
             time_zone_id="America/Chicago",
@@ -493,7 +493,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """A Friday-night bound does not create an empty Monday request."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 9, 19, 4, 59, 59, tzinfo=UTC),
             time_zone_id="America/Chicago",
@@ -526,7 +526,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """UTC request times shift while local session close remains 16:00."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 3, 21, 4, 59, 59, tzinfo=UTC),
             time_zone_id="America/Chicago",
@@ -563,7 +563,7 @@ class TestHistoricalDownloader:
         mocker: MockerFixture,
     ) -> None:
         """Old partial-session checkpoints do not suppress aligned requests."""
-        contract: FutureContract = FutureContractFactory(
+        contract: FuturesContract = FuturesContractFactory(
             con_id=1000,
             expiry=datetime(2026, 3, 20, 4, 59, 59, tzinfo=UTC),
             time_zone_id="America/Chicago",

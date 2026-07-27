@@ -1,12 +1,12 @@
 """Resumable IBKR futures historical data downloader."""
 
 from .downloader import DownloadConfig, HistoricalDownloader, RequestPacer
-from .models import DownloadResult, FutureContract, HistoricalBar
+from .models import DownloadResult, FuturesContract, HistoricalBar
 
 __all__ = [
     "DownloadConfig",
     "DownloadResult",
-    "FutureContract",
+    "FuturesContract",
     "HistoricalBar",
     "HistoricalDownloader",
     "RequestPacer",

@@ -7,8 +7,8 @@ from datetime import UTC, datetime
 from ibapi.contract import Contract, ContractDetails
 from pytest_mock import MockerFixture
 
-from ibkr_future_data.contracts import ContractDiscovery
-from ibkr_future_data.ibkr_client import IBKRClient
+from ibkr_futures_data.contracts import ContractDiscovery
+from ibkr_futures_data.ibkr_client import IBKRClient
 
 
 class ContractDetailsFactory:

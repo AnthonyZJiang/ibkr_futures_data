@@ -8,7 +8,7 @@ from decimal import Decimal
 
 
 @dataclass(frozen=True, slots=True)
-class FutureContract:
+class FuturesContract:
     """A canonical IBKR futures contract.
 
     Args:
@@ -71,7 +71,7 @@ class HistoricalBar:
 class DownloadResult:
     """Coverage summary for one downloaded contract."""
 
-    contract: FutureContract
+    contract: FuturesContract
     requests_completed: int
     requests_skipped: int
     bars_written: int

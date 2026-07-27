@@ -7,16 +7,16 @@ from decimal import Decimal
 
 import factory
 
-from ibkr_future_data.models import FutureContract, HistoricalBar
+from ibkr_futures_data.models import FuturesContract, HistoricalBar
 
 
-class FutureContractFactory(factory.Factory[FutureContract]):
+class FuturesContractFactory(factory.Factory[FuturesContract]):
     """Build valid futures contracts for tests."""
 
     class Meta:
         """Configure the produced model."""
 
-        model = FutureContract
+        model = FuturesContract
 
     con_id = factory.Sequence(lambda number: 1000 + number)
     symbol = "ES"

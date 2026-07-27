@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from ibkr_future_data.cli import DownloaderApplication
-from ibkr_future_data.downloader import DownloadConfig
-from ibkr_future_data.models import HistoricalBar
+from ibkr_futures_data.cli import DownloaderApplication
+from ibkr_futures_data.downloader import DownloadConfig
+from ibkr_futures_data.models import HistoricalBar
 
 
 class TestLocalConfiguration:

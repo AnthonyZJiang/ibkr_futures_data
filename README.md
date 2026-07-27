@@ -32,7 +32,7 @@ one-minute contracts than IBKR retains.
 4. Create and install this project:
 
 ```shell
-cd /Users/user/future_trader3_ws/ibkr_future_data
+cd /Users/user/future_trader3_ws/ibkr_futures_data
 PYENV_VERSION=3.12.12 pyenv exec python -m venv .venv
 .venv/bin/python -m pip install -e ".[dev]"
 ```

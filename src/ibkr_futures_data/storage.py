@@ -14,7 +14,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .models import FutureContract, HistoricalBar
+from .models import FuturesContract, HistoricalBar
 
 BAR_SCHEMA = pa.schema(
     [
@@ -90,7 +90,7 @@ class HistoricalStorage:
         """Close the checkpoint database."""
         self._connection.close()
 
-    def register_contract(self, contract: FutureContract) -> None:
+    def register_contract(self, contract: FuturesContract) -> None:
         """Record the canonical metadata for a discovered contract.
 
         Args:
@@ -227,7 +227,7 @@ class HistoricalStorage:
 
     def write_bars(
         self,
-        contract: FutureContract,
+        contract: FuturesContract,
         bars: Iterable[HistoricalBar],
     ) -> int:
         """Merge bars into monthly Parquet partitions atomically.
@@ -351,7 +351,7 @@ class HistoricalStorage:
             int(key.use_rth),
         )
 
-    def _partition_path(self, contract: FutureContract, year: int, month: int) -> Path:
+    def _partition_path(self, contract: FuturesContract, year: int, month: int) -> Path:
         """Build the monthly Parquet partition path."""
         return (
             self._raw_root

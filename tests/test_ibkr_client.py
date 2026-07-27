@@ -8,7 +8,7 @@ from ibapi.common import BarData
 from ibapi.contract import Contract, ContractDetails
 from pytest_mock import MockerFixture
 
-from ibkr_future_data.ibkr_client import IBKRClient, IBKRRequestError, IBKRTimeoutError
+from ibkr_futures_data.ibkr_client import IBKRClient, IBKRRequestError, IBKRTimeoutError
 
 
 class CallbackDriver:

@@ -16,7 +16,7 @@ from ibapi.contract import Contract
 
 from .contracts import ContractDiscovery
 from .ibkr_client import IBKRClient, IBKRRequestError, IBKRTimeoutError
-from .models import DownloadResult, FutureContract, HistoricalBar
+from .models import DownloadResult, FuturesContract, HistoricalBar
 from .storage import HistoricalStorage, RequestKey
 
 LOGGER = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ class HistoricalDownloader:
         self._sleeper = sleeper
         self._now_provider = now_provider
 
-    def download(self, contracts: list[FutureContract]) -> list[DownloadResult]:
+    def download(self, contracts: list[FuturesContract]) -> list[DownloadResult]:
         """Download all supplied contracts sequentially.
 
         Args:
@@ -152,7 +152,7 @@ class HistoricalDownloader:
 
     def _outside_configured_bounds(
         self,
-        contract: FutureContract,
+        contract: FuturesContract,
         effective_end: datetime,
     ) -> bool:
         """Return whether a contract's active range misses configured bounds."""
@@ -161,7 +161,7 @@ class HistoricalDownloader:
         active_start = self._previous_quarter_expiry(contract) - CONTRACT_ROLL_OVERLAP
         return active_start >= effective_end
 
-    def _outside_bounds_result(self, contract: FutureContract) -> DownloadResult:
+    def _outside_bounds_result(self, contract: FuturesContract) -> DownloadResult:
         """Build a result for a contract skipped without an IBKR history request."""
         coverage = self._storage.coverage(contract.con_id)
         return DownloadResult(
@@ -176,7 +176,7 @@ class HistoricalDownloader:
 
     def _download_contract(
         self,
-        contract: FutureContract,
+        contract: FuturesContract,
         effective_end: datetime,
     ) -> DownloadResult:
         """Download one contract until its discovered history boundary."""
@@ -275,7 +275,7 @@ class HistoricalDownloader:
             terminal_reason=terminal_reason,
         )
 
-    def _previous_quarter_expiry(self, contract: FutureContract) -> datetime:
+    def _previous_quarter_expiry(self, contract: FuturesContract) -> datetime:
         """Return the prior quarterly contract's standard expiration."""
         time_zone = ZoneInfo(contract.time_zone_id)
         localized_expiry = contract.expiry.astimezone(time_zone)
@@ -299,7 +299,7 @@ class HistoricalDownloader:
 
     def _initial_session_close(
         self,
-        contract: FutureContract,
+        contract: FuturesContract,
         upper_bound: datetime,
     ) -> datetime:
         """Return a session close that covers the requested upper boundary."""
@@ -334,7 +334,7 @@ class HistoricalDownloader:
 
     def _previous_session_close(
         self,
-        contract: FutureContract,
+        contract: FuturesContract,
         cursor: datetime,
     ) -> datetime:
         """Return the prior weekday's session close in the contract timezone."""

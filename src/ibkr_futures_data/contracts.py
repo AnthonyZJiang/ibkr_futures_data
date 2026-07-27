@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ibapi.contract import Contract, ContractDetails
 
 from .ibkr_client import IBKRClient, IBKRRequestError
-from .models import FutureContract
+from .models import FuturesContract
 
 EXPECTED_MULTIPLIERS = {"ES": "50", "NQ": "20"}
 LOGGER = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ class ContractDiscovery:
         self._exchange = exchange
         self._now_provider = now_provider
 
-    def discover(self, symbols: tuple[str, ...]) -> list[FutureContract]:
+    def discover(self, symbols: tuple[str, ...]) -> list[FuturesContract]:
         """Discover all dated futures returned for the requested roots.
 
         Args:
@@ -46,7 +46,7 @@ class ContractDiscovery:
         Returns:
             Unique dated contracts ordered by symbol and expiration.
         """
-        contracts: dict[int, FutureContract] = {}
+        contracts: dict[int, FuturesContract] = {}
         for raw_symbol in symbols:
             symbol = raw_symbol.upper()
             try:
@@ -73,7 +73,7 @@ class ContractDiscovery:
                     )
         return sorted(contracts.values(), key=lambda item: (item.symbol, item.expiry))
 
-    def to_ib_contract(self, contract: FutureContract) -> Contract:
+    def to_ib_contract(self, contract: FuturesContract) -> Contract:
         """Convert the domain contract to a fully qualified IBKR contract.
 
         Args:
@@ -94,7 +94,7 @@ class ContractDiscovery:
         ib_contract.includeExpired = True
         return ib_contract
 
-    def _from_details(self, details: ContractDetails) -> FutureContract | None:
+    def _from_details(self, details: ContractDetails) -> FuturesContract | None:
         """Normalize and filter one IBKR contract-details result."""
         contract = details.contract
         if contract.secType != "FUT" or not contract.localSymbol:
@@ -107,7 +107,7 @@ class ContractDiscovery:
             return None
         timezone_id = details.timeZoneId or "US/Central"
         expiry = self._parse_expiry(expiry_text, timezone_id)
-        return FutureContract(
+        return FuturesContract(
             con_id=int(contract.conId),
             symbol=str(contract.symbol),
             local_symbol=str(contract.localSymbol),
@@ -121,7 +121,7 @@ class ContractDiscovery:
 
     def _add_matches(
         self,
-        contracts: dict[int, FutureContract],
+        contracts: dict[int, FuturesContract],
         symbol: str,
         query: Contract,
     ) -> None:
@@ -143,7 +143,7 @@ class ContractDiscovery:
         return query
 
     def _candidate_contract_months(self) -> list[str]:
-        """Return quarterly months spanning IBKR's expired-future retention."""
+        """Return quarterly months spanning IBKR's expired-futures retention."""
         now = self._now_provider().astimezone(UTC)
         first_month_index = now.year * 12 + now.month - 1 - 27
         last_month_index = now.year * 12 + now.month - 1 + 15
