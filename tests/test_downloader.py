@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ibapi.contract import Contract
@@ -137,6 +137,38 @@ class TestHistoricalDownloader:
         discovery.to_ib_contract.assert_not_called()
         storage.close()
 
+    def test_future_contract_is_skipped_when_end_defaults_to_now(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """An omitted end bound does not contact contracts inactive as of now."""
+        contract: FutureContract = FutureContractFactory(
+            con_id=1000,
+            local_symbol="ESH0",
+            expiry=datetime(2030, 3, 16, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        storage = HistoricalStorage(tmp_path)
+        downloader = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2026, 7, 22, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 7, 25, tzinfo=UTC),
+        )
+
+        result = downloader.download([contract])[0]
+
+        assert result.terminal_reason == "outside configured bounds"
+        client.request_head_timestamp.assert_not_called()
+        client.request_historical_bars.assert_not_called()
+        discovery.to_ib_contract.assert_not_called()
+        storage.close()
+
     def test_download_is_idempotent_on_resume(
         self,
         tmp_path: Path,
@@ -172,6 +204,57 @@ class TestHistoricalDownloader:
         assert second.requests_skipped == 3
         assert second.bars_written == 0
         client.request_historical_bars.assert_not_called()
+        storage.close()
+
+    def test_extending_end_refetches_a_previously_clipped_session(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """A wider end bound fills bars omitted by an earlier partial session."""
+        contract: FutureContract = FutureContractFactory(
+            con_id=1000,
+            local_symbol="ESU6",
+            expiry=datetime(2026, 9, 19, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        earlier: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2026, 7, 23, 23, 59, tzinfo=UTC),
+        )
+        later: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2026, 7, 24, 19, 59, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2026, 6, 1, tzinfo=UTC)
+        client.request_historical_bars.return_value = [earlier, later]
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        first = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2026, 7, 23, 22, tzinfo=UTC),
+            end=datetime(2026, 7, 24, tzinfo=UTC),
+        )
+
+        first.download([contract])
+        client.request_historical_bars.reset_mock()
+        second = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2026, 7, 23, 22, tzinfo=UTC),
+            end=datetime(2026, 7, 24, 20, tzinfo=UTC),
+        )
+        result = second.download([contract])[0]
+
+        assert result.requests_completed == 1
+        assert result.requests_skipped == 0
+        assert result.bars_written == 1
+        assert result.latest_bar == later.timestamp
         storage.close()
 
     def test_transient_error_retries_after_fifteen_seconds(
@@ -404,6 +487,39 @@ class TestHistoricalDownloader:
         assert requested_ends == [datetime(2026, 1, 12, 22, tzinfo=UTC)]
         storage.close()
 
+    def test_friday_after_close_uses_friday_session_close(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """A Friday-night bound does not create an empty Monday request."""
+        contract: FutureContract = FutureContractFactory(
+            con_id=1000,
+            expiry=datetime(2026, 9, 19, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2026, 6, 1, tzinfo=UTC)
+        client.request_historical_bars.return_value = []
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        downloader = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2026, 7, 23, 22, tzinfo=UTC),
+            end=datetime(2026, 7, 25, tzinfo=UTC),
+        )
+
+        downloader.download([contract])
+
+        requested_ends = [
+            call.args[1] for call in client.request_historical_bars.call_args_list
+        ]
+        assert requested_ends == [datetime(2026, 7, 24, 21, tzinfo=UTC)]
+        storage.close()
+
     def test_session_closes_follow_chicago_daylight_saving_time(
         self,
         tmp_path: Path,
@@ -471,6 +587,8 @@ class TestHistoricalDownloader:
         legacy_key = RequestKey(
             con_id=contract.con_id,
             end=datetime(2026, 1, 7, 4, 59, 59, tzinfo=UTC),
+            filter_start=datetime(2026, 1, 6, 4, 59, 59, tzinfo=UTC),
+            filter_end=datetime(2026, 1, 7, 4, 59, 59, tzinfo=UTC),
             duration="1 D",
             bar_size="1 min",
             what_to_show="TRADES",
@@ -502,7 +620,8 @@ class TestHistoricalDownloader:
         *,
         sleeper: object | None = None,
         start: datetime = datetime(2026, 6, 1, tzinfo=UTC),
-        end: datetime = datetime(2026, 6, 3, tzinfo=UTC),
+        end: datetime | None = datetime(2026, 6, 3, tzinfo=UTC),
+        now: datetime = datetime(2026, 6, 4, tzinfo=UTC),
     ) -> HistoricalDownloader:
         """Build a downloader with pacing disabled for tests."""
         sleep_callable = sleeper if callable(sleeper) else lambda seconds: None
@@ -517,5 +636,5 @@ class TestHistoricalDownloader:
                 max_retries=1,
             ),
             sleeper=sleep_callable,
-            now_provider=lambda: end + timedelta(days=1),
+            now_provider=lambda: now,
         )

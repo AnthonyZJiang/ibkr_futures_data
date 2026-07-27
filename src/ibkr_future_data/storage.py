@@ -37,6 +37,8 @@ class RequestKey:
 
     con_id: int
     end: datetime
+    filter_start: datetime
+    filter_end: datetime
     duration: str
     bar_size: str
     what_to_show: str
@@ -46,6 +48,16 @@ class RequestKey:
     def end_iso(self) -> str:
         """Return the request end normalized to an ISO UTC string."""
         return self.end.astimezone(UTC).isoformat()
+
+    @property
+    def filter_start_iso(self) -> str:
+        """Return the persisted interval start as an ISO UTC string."""
+        return self.filter_start.astimezone(UTC).isoformat()
+
+    @property
+    def filter_end_iso(self) -> str:
+        """Return the persisted interval end as an ISO UTC string."""
+        return self.filter_end.astimezone(UTC).isoformat()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,8 +138,8 @@ class HistoricalStorage:
         row = self._connection.execute(
             """
             SELECT status FROM requests
-            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
-              AND what_to_show=? AND use_rth=?
+            WHERE con_id=? AND end_time=? AND filter_start=? AND filter_end=?
+              AND duration=? AND bar_size=? AND what_to_show=? AND use_rth=?
             """,
             self._key_parameters(key),
         ).fetchone()
@@ -143,10 +155,14 @@ class HistoricalStorage:
         self._connection.execute(
             """
             INSERT INTO requests (
-                con_id, end_time, duration, bar_size, what_to_show, use_rth,
-                status, attempts, updated_at, error_code, error_message
-            ) VALUES (?, ?, ?, ?, ?, ?, 'running', 1, ?, NULL, NULL)
-            ON CONFLICT(con_id, end_time, duration, bar_size, what_to_show, use_rth)
+                con_id, end_time, filter_start, filter_end, duration, bar_size,
+                what_to_show, use_rth, status, attempts, updated_at, error_code,
+                error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, ?, NULL, NULL)
+            ON CONFLICT(
+                con_id, end_time, filter_start, filter_end, duration, bar_size,
+                what_to_show, use_rth
+            )
             DO UPDATE SET
                 status='running',
                 attempts=requests.attempts + 1,
@@ -169,8 +185,8 @@ class HistoricalStorage:
             """
             UPDATE requests
             SET status='complete', bar_count=?, updated_at=?
-            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
-              AND what_to_show=? AND use_rth=?
+            WHERE con_id=? AND end_time=? AND filter_start=? AND filter_end=?
+              AND duration=? AND bar_size=? AND what_to_show=? AND use_rth=?
             """,
             (
                 bar_count,
@@ -197,8 +213,8 @@ class HistoricalStorage:
             """
             UPDATE requests
             SET status='failed', error_code=?, error_message=?, updated_at=?
-            WHERE con_id=? AND end_time=? AND duration=? AND bar_size=?
-              AND what_to_show=? AND use_rth=?
+            WHERE con_id=? AND end_time=? AND filter_start=? AND filter_end=?
+              AND duration=? AND bar_size=? AND what_to_show=? AND use_rth=?
             """,
             (
                 error_code,
@@ -271,6 +287,12 @@ class HistoricalStorage:
 
     def _create_schema(self) -> None:
         """Create checkpoint tables when absent."""
+        request_columns = {
+            str(row[1])
+            for row in self._connection.execute("PRAGMA table_info(requests)")
+        }
+        if request_columns and not {"filter_start", "filter_end"} <= request_columns:
+            self._connection.execute("DROP TABLE requests")
         self._connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS contracts (
@@ -288,6 +310,8 @@ class HistoricalStorage:
             CREATE TABLE IF NOT EXISTS requests (
                 con_id INTEGER NOT NULL,
                 end_time TEXT NOT NULL,
+                filter_start TEXT NOT NULL,
+                filter_end TEXT NOT NULL,
                 duration TEXT NOT NULL,
                 bar_size TEXT NOT NULL,
                 what_to_show TEXT NOT NULL,
@@ -299,7 +323,8 @@ class HistoricalStorage:
                 error_message TEXT,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (
-                    con_id, end_time, duration, bar_size, what_to_show, use_rth
+                    con_id, end_time, filter_start, filter_end, duration,
+                    bar_size, what_to_show, use_rth
                 )
             );
 
@@ -318,6 +343,8 @@ class HistoricalStorage:
         return (
             key.con_id,
             key.end_iso,
+            key.filter_start_iso,
+            key.filter_end_iso,
             key.duration,
             key.bar_size,
             key.what_to_show,

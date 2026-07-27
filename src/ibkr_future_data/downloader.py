@@ -140,21 +140,26 @@ class HistoricalDownloader:
             Per-contract coverage summaries.
         """
         results: list[DownloadResult] = []
+        effective_end = self._config.end or self._now_provider()
         for contract in contracts:
             self._storage.register_contract(contract)
-            if self._outside_configured_bounds(contract):
+            if self._outside_configured_bounds(contract, effective_end):
                 LOGGER.info("%s: outside configured bounds; skipping", contract.local_symbol)
                 results.append(self._outside_bounds_result(contract))
                 continue
-            results.append(self._download_contract(contract))
+            results.append(self._download_contract(contract, effective_end))
         return results
 
-    def _outside_configured_bounds(self, contract: FutureContract) -> bool:
+    def _outside_configured_bounds(
+        self,
+        contract: FutureContract,
+        effective_end: datetime,
+    ) -> bool:
         """Return whether a contract's active range misses configured bounds."""
         if self._config.start is not None and contract.expiry <= self._config.start:
             return True
         active_start = self._previous_quarter_expiry(contract) - CONTRACT_ROLL_OVERLAP
-        return self._config.end is not None and active_start >= self._config.end
+        return active_start >= effective_end
 
     def _outside_bounds_result(self, contract: FutureContract) -> DownloadResult:
         """Build a result for a contract skipped without an IBKR history request."""
@@ -172,6 +177,7 @@ class HistoricalDownloader:
     def _download_contract(
         self,
         contract: FutureContract,
+        effective_end: datetime,
     ) -> DownloadResult:
         """Download one contract until its discovered history boundary."""
         ib_contract = self._discovery.to_ib_contract(contract)
@@ -198,8 +204,7 @@ class HistoricalDownloader:
             previous_expiry - CONTRACT_ROLL_OVERLAP,
         ]
         lower_bound = max(lower_bounds)
-        configured_end = self._config.end or self._now_provider()
-        upper_bound = min(configured_end.astimezone(UTC), contract.expiry)
+        upper_bound = min(effective_end.astimezone(UTC), contract.expiry)
         cursor = self._initial_session_close(contract, upper_bound)
         completed = 0
         skipped = 0
@@ -213,9 +218,12 @@ class HistoricalDownloader:
             lower_bound.isoformat(),
         )
         while cursor > lower_bound:
+            previous_cursor = self._previous_session_close(contract, cursor)
             key = RequestKey(
                 con_id=contract.con_id,
                 end=cursor,
+                filter_start=max(lower_bound, previous_cursor),
+                filter_end=min(cursor, upper_bound),
                 duration=self._config.duration,
                 bar_size=self._config.bar_size,
                 what_to_show=self._config.what_to_show,
@@ -223,7 +231,7 @@ class HistoricalDownloader:
             )
             if self._storage.is_request_complete(key):
                 skipped += 1
-                cursor = self._previous_session_close(contract, cursor)
+                cursor = previous_cursor
                 continue
             try:
                 bars = self._request_bars_with_retry(ib_contract, key)
@@ -231,7 +239,7 @@ class HistoricalDownloader:
                 if exc.no_data:
                     self._storage.complete_request(key, 0)
                     completed += 1
-                    cursor = self._previous_session_close(contract, cursor)
+                    cursor = previous_cursor
                     continue
                 terminal_reason = str(exc)
                 LOGGER.error("%s: stopping after %s", contract.local_symbol, exc)
@@ -254,7 +262,7 @@ class HistoricalDownloader:
                 cursor.date().isoformat(),
                 len(bars),
             )
-            cursor = self._previous_session_close(contract, cursor)
+            cursor = previous_cursor
 
         coverage = self._storage.coverage(contract.con_id)
         return DownloadResult(
@@ -314,7 +322,10 @@ class HistoricalDownloader:
             while local_date.weekday() >= 5:
                 local_date -= timedelta(days=1)
             return self._session_close(local_date, time_zone)
-        if localized_upper.hour >= SESSION_CLOSE_HOUR + 1:
+        if (
+            localized_upper.hour >= SESSION_CLOSE_HOUR + 1
+            and local_date.weekday() != calendar.FRIDAY
+        ):
             local_date += timedelta(days=1)
             while local_date.weekday() >= 5:
                 local_date += timedelta(days=1)

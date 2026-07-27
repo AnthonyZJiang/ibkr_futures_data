@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -136,6 +136,8 @@ class TestInactiveDataCleaner:
         return RequestKey(
             con_id=con_id,
             end=end,
+            filter_start=end - timedelta(days=1),
+            filter_end=end,
             duration="1 D",
             bar_size="1 min",
             what_to_show="TRADES",

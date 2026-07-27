@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,8 @@ class TestHistoricalStorage:
         key = RequestKey(
             con_id=123,
             end=datetime(2026, 1, 2, tzinfo=UTC),
+            filter_start=datetime(2026, 1, 1, tzinfo=UTC),
+            filter_end=datetime(2026, 1, 2, tzinfo=UTC),
             duration="1 D",
             bar_size="1 min",
             what_to_show="TRADES",
@@ -37,6 +40,43 @@ class TestHistoricalStorage:
         reopened = HistoricalStorage(tmp_path)
         assert reopened.is_request_complete(key) is True
         reopened.close()
+
+    def test_legacy_checkpoint_is_invalidated_when_filter_bounds_are_unknown(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """An old completion cannot suppress a newly bounded request."""
+        connection = sqlite3.connect(tmp_path / "checkpoints.sqlite3")
+        connection.execute(
+            """
+            CREATE TABLE requests (
+                con_id INTEGER,
+                end_time TEXT,
+                status TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO requests VALUES (?, ?, ?)",
+            (123, "2026-01-02T00:00:00+00:00", "complete"),
+        )
+        connection.commit()
+        connection.close()
+        key = RequestKey(
+            con_id=123,
+            end=datetime(2026, 1, 2, tzinfo=UTC),
+            filter_start=datetime(2026, 1, 1, tzinfo=UTC),
+            filter_end=datetime(2026, 1, 2, tzinfo=UTC),
+            duration="1 D",
+            bar_size="1 min",
+            what_to_show="TRADES",
+            use_rth=False,
+        )
+
+        storage = HistoricalStorage(tmp_path)
+
+        assert storage.is_request_complete(key) is False
+        storage.close()
 
     def test_repeated_bar_write_deduplicates_timestamp(self, tmp_path: Path) -> None:
         """Writing an overlapping chunk preserves one row per timestamp."""
@@ -101,6 +141,8 @@ class TestHistoricalStorage:
         key = RequestKey(
             con_id=321,
             end=datetime(2026, 2, 3, tzinfo=UTC),
+            filter_start=datetime(2026, 2, 2, tzinfo=UTC),
+            filter_end=datetime(2026, 2, 3, tzinfo=UTC),
             duration="1 D",
             bar_size="1 min",
             what_to_show="TRADES",
