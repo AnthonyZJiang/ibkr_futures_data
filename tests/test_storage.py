@@ -191,3 +191,41 @@ class TestHistoricalStorage:
             raise AssertionError("Expected mismatched con_id to fail")
         finally:
             storage.close()
+
+    def test_list_contracts_round_trips_registered_details(
+        self, tmp_path: Path
+    ) -> None:
+        """Registered contracts reload with identical normalized fields."""
+        es: FuturesContract = FuturesContractFactory(con_id=1000)
+        nq: FuturesContract = FuturesContractFactory(
+            con_id=2000,
+            symbol="NQ",
+            local_symbol="NQU6",
+            expiry=datetime(2026, 9, 18, 23, 59, tzinfo=UTC),
+        )
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(es)
+        storage.register_contract(nq)
+
+        all_contracts = storage.list_contracts()
+        es_contracts = storage.list_contracts(("ES",))
+
+        assert {c.con_id for c in all_contracts} == {1000, 2000}
+        assert [c.con_id for c in es_contracts] == [1000]
+        assert es_contracts[0].local_symbol == es.local_symbol
+        assert es_contracts[0].expiry == es.expiry
+        assert es_contracts[0].expiry.tzinfo is UTC
+        storage.close()
+
+    def test_list_contracts_filters_symbols_case_insensitively(
+        self, tmp_path: Path
+    ) -> None:
+        """The symbol filter is case-insensitive."""
+        es: FuturesContract = FuturesContractFactory(con_id=1000)
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(es)
+
+        matches = storage.list_contracts(("es",))
+
+        assert [c.con_id for c in matches] == [1000]
+        storage.close()

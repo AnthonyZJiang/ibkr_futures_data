@@ -82,6 +82,7 @@ class HistoricalStorage:
         self._raw_root = self._root / "raw"
         self._raw_root.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(self._root / "checkpoints.sqlite3")
+        self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA synchronous=FULL")
         self._create_schema()
@@ -125,6 +126,42 @@ class HistoricalStorage:
             ),
         )
         self._connection.commit()
+
+    def list_contracts(self, symbols: Iterable[str] | None = None) -> list[FuturesContract]:
+        """Return cached contracts, optionally filtered to root symbols.
+
+        Args:
+            symbols: Restrict results to these root symbols (case-insensitive).
+                If omitted, every cached contract is returned.
+
+        Returns:
+            Canonical contracts ordered by symbol then expiration.
+        """
+        if symbols is None:
+            rows = self._connection.execute(
+                "SELECT * FROM contracts ORDER BY symbol, expiry"
+            ).fetchall()
+        else:
+            placeholders = ",".join("?" for _ in symbols)
+            rows = self._connection.execute(
+                f"SELECT * FROM contracts WHERE symbol IN ({placeholders}) "
+                "ORDER BY symbol, expiry",
+                tuple(symbol.upper() for symbol in symbols),
+            ).fetchall()
+        return [
+            FuturesContract(
+                con_id=int(row["con_id"]),
+                symbol=str(row["symbol"]),
+                local_symbol=str(row["local_symbol"]),
+                expiry=datetime.fromisoformat(str(row["expiry"])).astimezone(UTC),
+                exchange=str(row["exchange"]),
+                currency=str(row["currency"]),
+                multiplier=str(row["multiplier"]),
+                trading_class=str(row["trading_class"]),
+                time_zone_id=str(row["time_zone_id"]),
+            )
+            for row in rows
+        ]
 
     def head(self, con_id: int) -> datetime | None:
         """Return the persisted earliest-data timestamp for a contract, if any.
