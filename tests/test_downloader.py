@@ -335,6 +335,209 @@ class TestHistoricalDownloader:
         assert result.terminal_reason == "earliest available data reached"
         storage.close()
 
+    def test_resume_reuses_persisted_head_without_requery(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """A second run of a fully covered contract reuses persisted head."""
+        contract: FuturesContract = FuturesContractFactory(
+            con_id=1000,
+            expiry=datetime(2026, 6, 30, tzinfo=UTC),
+        )
+        bar: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2026, 6, 2, 12, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2026, 6, 1, tzinfo=UTC)
+        client.request_historical_bars.return_value = [bar]
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+
+        first = self._build_downloader(client, discovery, storage)
+        first.download([contract])
+        assert client.request_head_timestamp.call_count == 1
+
+        client.request_head_timestamp.reset_mock()
+        client.request_historical_bars.reset_mock()
+        second = self._build_downloader(client, discovery, storage)
+        second.download([contract])
+
+        client.request_head_timestamp.assert_not_called()
+        client.request_historical_bars.assert_not_called()
+        storage.close()
+
+    def test_open_session_requests_only_missing_gap(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """A live open session is refetched only for the post-last-bar gap."""
+        contract: FuturesContract = FuturesContractFactory(
+            con_id=1000,
+            local_symbol="ESU6",
+            expiry=datetime(2026, 9, 19, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        existing: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2026, 7, 1, 14, 0, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2026, 6, 1, tzinfo=UTC)
+        client.request_historical_bars.return_value = []
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(contract)
+        storage.write_bars(contract, [existing])
+        downloader = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2026, 6, 1, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 7, 1, 15, 0, tzinfo=UTC),
+        )
+
+        downloader.download([contract])
+
+        first = client.request_historical_bars.call_args_list[0]
+        assert first.args[1] == datetime(2026, 7, 1, 15, 0, tzinfo=UTC)
+        assert first.args[2] == "3600 S"
+        storage.close()
+
+    def test_expired_contract_does_not_refetch_open_session_gap(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """An expired contract is never treated as a live open session."""
+        contract: FuturesContract = FuturesContractFactory(
+            con_id=1000,
+            local_symbol="ESU5",
+            expiry=datetime(2025, 9, 20, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        existing: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2025, 9, 19, 20, 0, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2025, 6, 7, tzinfo=UTC)
+        client.request_historical_bars.return_value = []
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(contract)
+        storage.write_bars(contract, [existing])
+        downloader = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2025, 6, 7, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 8, 26, tzinfo=UTC),
+        )
+
+        downloader.download([contract])
+
+        for call in client.request_historical_bars.call_args_list:
+            assert call.args[1] != contract.expiry
+            assert call.args[2] == "1 D"
+        storage.close()
+
+    def test_expired_fully_downloaded_contract_is_skipped(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """An expired, fully downloaded contract is skipped without any request."""
+        contract: FuturesContract = FuturesContractFactory(
+            con_id=1000,
+            local_symbol="ESU5",
+            expiry=datetime(2025, 9, 20, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        bar: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2025, 9, 19, 20, 0, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2025, 6, 7, tzinfo=UTC)
+        client.request_historical_bars.return_value = [bar]
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        first = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2025, 6, 7, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 8, 26, tzinfo=UTC),
+        )
+        first.download([contract])
+        client.request_head_timestamp.reset_mock()
+        client.request_historical_bars.reset_mock()
+        second = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2025, 6, 7, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 8, 26, tzinfo=UTC),
+        )
+
+        result = second.download([contract])[0]
+
+        assert result.terminal_reason == "fully downloaded"
+        assert result.requests_completed == 0
+        client.request_head_timestamp.assert_not_called()
+        client.request_historical_bars.assert_not_called()
+        storage.close()
+
+    def test_expired_partially_downloaded_contract_is_not_skipped(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """An expired contract with an incomplete session is still downloaded."""
+        contract: FuturesContract = FuturesContractFactory(
+            con_id=1000,
+            local_symbol="ESU5",
+            expiry=datetime(2025, 9, 20, 4, 59, 59, tzinfo=UTC),
+            time_zone_id="America/Chicago",
+        )
+        existing: HistoricalBar = HistoricalBarFactory(
+            con_id=contract.con_id,
+            timestamp=datetime(2025, 9, 19, 20, 0, tzinfo=UTC),
+        )
+        client = mocker.Mock(spec=IBKRClient)
+        client.request_head_timestamp.return_value = datetime(2025, 6, 7, tzinfo=UTC)
+        client.request_historical_bars.return_value = [existing]
+        discovery = mocker.Mock(spec=ContractDiscovery)
+        discovery.to_ib_contract.return_value = Contract()
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(contract)
+        storage.write_bars(contract, [existing])
+        downloader = self._build_downloader(
+            client,
+            discovery,
+            storage,
+            start=datetime(2025, 6, 7, tzinfo=UTC),
+            end=None,
+            now=datetime(2026, 8, 26, tzinfo=UTC),
+        )
+
+        result = downloader.download([contract])[0]
+
+        assert result.terminal_reason != "fully downloaded"
+        client.request_head_timestamp.assert_called_once()
+        storage.close()
+
     def test_contract_range_keeps_two_weeks_before_previous_expiry(
         self,
         tmp_path: Path,

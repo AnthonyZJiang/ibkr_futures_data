@@ -126,6 +126,39 @@ class HistoricalStorage:
         )
         self._connection.commit()
 
+    def head(self, con_id: int) -> datetime | None:
+        """Return the persisted earliest-data timestamp for a contract, if any.
+
+        Args:
+            con_id: IBKR contract identifier.
+
+        Returns:
+            The head timestamp recorded the last time it was discovered, or None.
+        """
+        row = self._connection.execute(
+            "SELECT head FROM contract_heads WHERE con_id=?",
+            (con_id,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return datetime.fromisoformat(row[0])
+
+    def store_head(self, con_id: int, head: datetime) -> None:
+        """Persist the earliest-data timestamp for a contract.
+
+        Args:
+            con_id: IBKR contract identifier.
+            head: Earliest available timestamp in UTC.
+        """
+        self._connection.execute(
+            """
+            INSERT INTO contract_heads (con_id, head) VALUES (?, ?)
+            ON CONFLICT(con_id) DO UPDATE SET head=excluded.head
+            """,
+            (con_id, head.astimezone(UTC).isoformat()),
+        )
+        self._connection.commit()
+
     def is_request_complete(self, key: RequestKey) -> bool:
         """Return whether a request has already been persisted successfully.
 
@@ -333,6 +366,11 @@ class HistoricalStorage:
                 bar_count INTEGER NOT NULL,
                 earliest TEXT,
                 latest TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS contract_heads (
+                con_id INTEGER PRIMARY KEY,
+                head TEXT NOT NULL
             );
             """
         )
