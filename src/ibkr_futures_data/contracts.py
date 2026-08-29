@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import calendar
 import logging
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ibapi.contract import Contract, ContractDetails
@@ -14,6 +14,7 @@ from .ibkr_client import IBKRClient, IBKRRequestError
 from .models import FuturesContract
 
 EXPECTED_MULTIPLIERS = {"ES": "50", "NQ": "20"}
+CONTRACT_ROLL_OVERLAP = timedelta(days=14)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -37,41 +38,118 @@ class ContractDiscovery:
         self._exchange = exchange
         self._now_provider = now_provider
 
-    def discover(self, symbols: tuple[str, ...]) -> list[FuturesContract]:
-        """Discover all dated futures returned for the requested roots.
+    def discover(
+        self,
+        symbols: tuple[str, ...],
+        cached: Mapping[str, list[FuturesContract]] | None = None,
+        refresh: bool = False,
+    ) -> list[FuturesContract]:
+        """Discover dated futures, reusing already-cached contract details.
 
         Args:
             symbols: Futures root symbols.
+            cached: Contracts already persisted, keyed by upper-cased root.
+            refresh: Re-query IBKR for every contract, including cached ones.
 
         Returns:
             Unique dated contracts ordered by symbol and expiration.
         """
-        contracts: dict[int, FuturesContract] = {}
+        cached = cached or {}
+        result: dict[int, FuturesContract] = {}
         for raw_symbol in symbols:
             symbol = raw_symbol.upper()
+            known = cached.get(symbol, [])
+            if refresh:
+                known_by_id = {c.con_id: c for c in known}
+                for found in self._discover_symbol(symbol):
+                    known_by_id[found.con_id] = found
+                result.update(known_by_id)
+            elif known:
+                known_by_id = {c.con_id: c for c in known}
+                known_expiries = {c.expiry for c in known}
+                if self._needs_new_contract(known):
+                    newest = max(known, key=lambda c: c.expiry)
+                    for found in self._discover_next(symbol, newest.expiry):
+                        if found.expiry not in known_expiries:
+                            known_by_id.setdefault(found.con_id, found)
+                            known_expiries.add(found.expiry)
+                result.update(known_by_id)
+            else:
+                result.update({c.con_id: c for c in self._discover_symbol(symbol)})
+        return sorted(result.values(), key=lambda item: (item.symbol, item.expiry))
+
+    def _discover_symbol(self, symbol: str) -> list[FuturesContract]:
+        """Discover every dated contract IBKR holds for one symbol."""
+        contracts: dict[int, FuturesContract] = {}
+        try:
+            self._add_matches(contracts, symbol, self._contract_query(symbol))
+        except IBKRRequestError as exc:
+            if exc.code not in {166, 200}:
+                raise
+            LOGGER.warning("%s broad contract query failed: %s", symbol, exc)
+        for contract_month in self._candidate_contract_months():
             try:
-                self._add_matches(contracts, symbol, self._contract_query(symbol))
+                self._add_matches(
+                    contracts,
+                    symbol,
+                    self._contract_query(symbol, contract_month),
+                )
             except IBKRRequestError as exc:
                 if exc.code not in {166, 200}:
                     raise
-                LOGGER.warning("%s broad contract query failed: %s", symbol, exc)
-            for contract_month in self._candidate_contract_months():
-                try:
-                    self._add_matches(
-                        contracts,
-                        symbol,
-                        self._contract_query(symbol, contract_month),
-                    )
-                except IBKRRequestError as exc:
-                    if exc.code not in {166, 200}:
-                        raise
-                    LOGGER.warning(
-                        "%s %s could not be resolved: %s",
-                        symbol,
-                        contract_month,
-                        exc,
-                    )
-        return sorted(contracts.values(), key=lambda item: (item.symbol, item.expiry))
+                LOGGER.warning(
+                    "%s %s could not be resolved: %s",
+                    symbol,
+                    contract_month,
+                    exc,
+                )
+        return list(contracts.values())
+
+    def _needs_new_contract(self, known: list[FuturesContract]) -> bool:
+        """Return whether the front contract is near expiry and a new quarter
+        should be probed for.
+
+        A symbol needs its next quarterly contract once its newest cached
+        contract approaches the roll window, since the next contract's data
+        overlaps the tail of the front contract.
+        """
+        newest_expiry = max(c.expiry for c in known)
+        return newest_expiry - CONTRACT_ROLL_OVERLAP <= self._now_provider()
+
+    def _discover_next(
+        self,
+        symbol: str,
+        after_expiry: datetime,
+    ) -> list[FuturesContract]:
+        """Discover the single contract expiring just after a given date."""
+        contracts: dict[int, FuturesContract] = {}
+        contract_month = self._next_quarter_month(after_expiry)
+        try:
+            self._add_matches(
+                contracts,
+                symbol,
+                self._contract_query(symbol, contract_month),
+            )
+        except IBKRRequestError as exc:
+            if exc.code not in {166, 200}:
+                raise
+            LOGGER.warning(
+                "%s %s could not be resolved: %s",
+                symbol,
+                contract_month,
+                exc,
+            )
+        return list(contracts.values())
+
+    def _next_quarter_month(self, after: datetime) -> str:
+        """Return the first quarterly contract month strictly after a date."""
+        month_index = after.year * 12 + after.month - 1 + 1
+        for candidate in range(month_index, month_index + 12):
+            year, zero_based_month = divmod(candidate, 12)
+            month = zero_based_month + 1
+            if month in {3, 6, 9, 12}:
+                return f"{year:04d}{month:02d}"
+        raise AssertionError("no quarterly month found")
 
     def to_ib_contract(self, contract: FuturesContract) -> Contract:
         """Convert the domain contract to a fully qualified IBKR contract.
@@ -143,7 +221,7 @@ class ContractDiscovery:
         return query
 
     def _candidate_contract_months(self) -> list[str]:
-        """Return quarterly months spanning IBKR's expired-futures retention."""
+        """Return quarterly months spanning IBKR's contract retention."""
         now = self._now_provider().astimezone(UTC)
         first_month_index = now.year * 12 + now.month - 1 - 27
         last_month_index = now.year * 12 + now.month - 1 + 15

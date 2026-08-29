@@ -154,6 +154,29 @@ class TestHistoricalStorage:
         assert storage.is_request_complete(key) is False
         storage.close()
 
+    def test_head_is_persisted_and_reused_across_resumes(self, tmp_path: Path) -> None:
+        """A discovered head timestamp survives a storage reopen."""
+        storage = HistoricalStorage(tmp_path)
+        head = datetime(2026, 6, 1, 4, 59, 59, tzinfo=UTC)
+
+        assert storage.head(123) is None
+        storage.store_head(123, head)
+        assert storage.head(123) == head
+        storage.close()
+
+        reopened = HistoricalStorage(tmp_path)
+        assert reopened.head(123) == head
+        reopened.close()
+
+    def test_head_normalizes_to_utc(self, tmp_path: Path) -> None:
+        """A head stored in another zone is read back in UTC."""
+        storage = HistoricalStorage(tmp_path)
+        from datetime import timezone
+
+        storage.store_head(123, datetime(2026, 6, 1, 20, tzinfo=timezone(timedelta(hours=5))))
+        assert storage.head(123) == datetime(2026, 6, 1, 15, tzinfo=UTC)
+        storage.close()
+
     def test_bar_for_another_contract_is_rejected(self, tmp_path: Path) -> None:
         """Storage refuses to place a bar under the wrong contract."""
         contract: FuturesContract = FuturesContractFactory(con_id=1000)
@@ -168,3 +191,41 @@ class TestHistoricalStorage:
             raise AssertionError("Expected mismatched con_id to fail")
         finally:
             storage.close()
+
+    def test_list_contracts_round_trips_registered_details(
+        self, tmp_path: Path
+    ) -> None:
+        """Registered contracts reload with identical normalized fields."""
+        es: FuturesContract = FuturesContractFactory(con_id=1000)
+        nq: FuturesContract = FuturesContractFactory(
+            con_id=2000,
+            symbol="NQ",
+            local_symbol="NQU6",
+            expiry=datetime(2026, 9, 18, 23, 59, tzinfo=UTC),
+        )
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(es)
+        storage.register_contract(nq)
+
+        all_contracts = storage.list_contracts()
+        es_contracts = storage.list_contracts(("ES",))
+
+        assert {c.con_id for c in all_contracts} == {1000, 2000}
+        assert [c.con_id for c in es_contracts] == [1000]
+        assert es_contracts[0].local_symbol == es.local_symbol
+        assert es_contracts[0].expiry == es.expiry
+        assert es_contracts[0].expiry.tzinfo is UTC
+        storage.close()
+
+    def test_list_contracts_filters_symbols_case_insensitively(
+        self, tmp_path: Path
+    ) -> None:
+        """The symbol filter is case-insensitive."""
+        es: FuturesContract = FuturesContractFactory(con_id=1000)
+        storage = HistoricalStorage(tmp_path)
+        storage.register_contract(es)
+
+        matches = storage.list_contracts(("es",))
+
+        assert [c.con_id for c in matches] == [1000]
+        storage.close()

@@ -6,7 +6,7 @@ import calendar
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TypeVar
@@ -181,20 +181,23 @@ class HistoricalDownloader:
     ) -> DownloadResult:
         """Download one contract until its discovered history boundary."""
         ib_contract = self._discovery.to_ib_contract(contract)
-        try:
-            head = self._request_head_with_retry(ib_contract)
-        except (IBKRRequestError, IBKRTimeoutError) as exc:
-            LOGGER.error("%s: cannot discover earliest data: %s", contract.local_symbol, exc)
-            coverage = self._storage.coverage(contract.con_id)
-            return DownloadResult(
-                contract=contract,
-                requests_completed=0,
-                requests_skipped=0,
-                bars_written=0,
-                earliest_bar=coverage.earliest,
-                latest_bar=coverage.latest,
-                terminal_reason=str(exc),
-            )
+        head = self._storage.head(contract.con_id)
+        if head is None:
+            try:
+                head = self._request_head_with_retry(ib_contract)
+            except (IBKRRequestError, IBKRTimeoutError) as exc:
+                LOGGER.error("%s: cannot discover earliest data: %s", contract.local_symbol, exc)
+                coverage = self._storage.coverage(contract.con_id)
+                return DownloadResult(
+                    contract=contract,
+                    requests_completed=0,
+                    requests_skipped=0,
+                    bars_written=0,
+                    earliest_bar=coverage.earliest,
+                    latest_bar=coverage.latest,
+                    terminal_reason=str(exc),
+                )
+            self._storage.store_head(contract.con_id, head)
 
         configured_start = self._config.start or head
         previous_expiry = self._previous_quarter_expiry(contract)
@@ -210,6 +213,26 @@ class HistoricalDownloader:
         skipped = 0
         written = 0
         terminal_reason = "earliest available data reached"
+        latest_before = self._storage.coverage(contract.con_id).latest
+        newest_session = True
+
+        if self._is_expired_and_complete(
+            contract,
+            effective_end,
+            lower_bound,
+            upper_bound,
+        ):
+            LOGGER.info("%s: expired and fully downloaded; skipping", contract.local_symbol)
+            coverage = self._storage.coverage(contract.con_id)
+            return DownloadResult(
+                contract=contract,
+                requests_completed=0,
+                requests_skipped=0,
+                bars_written=0,
+                earliest_bar=coverage.earliest,
+                latest_bar=coverage.latest,
+                terminal_reason="fully downloaded",
+            )
 
         LOGGER.info(
             "%s: downloading from %s back to %s",
@@ -219,12 +242,28 @@ class HistoricalDownloader:
         )
         while cursor > lower_bound:
             previous_cursor = self._previous_session_close(contract, cursor)
+            request_start = max(lower_bound, previous_cursor)
+            request_end = cursor
+            request_filter_end = min(cursor, upper_bound)
+            request_duration = self._config.duration
+            if (
+                newest_session
+                and self._config.end is None
+                and latest_before is not None
+                and contract.expiry > effective_end
+                and latest_before >= previous_cursor
+                and latest_before < upper_bound
+            ):
+                request_start = max(latest_before, lower_bound)
+                request_end = upper_bound
+                request_filter_end = request_end
+                request_duration = self._format_duration(request_end - request_start)
             key = RequestKey(
                 con_id=contract.con_id,
-                end=cursor,
-                filter_start=max(lower_bound, previous_cursor),
-                filter_end=min(cursor, upper_bound),
-                duration=self._config.duration,
+                end=request_end,
+                filter_start=request_start,
+                filter_end=request_filter_end,
+                duration=request_duration,
                 bar_size=self._config.bar_size,
                 what_to_show=self._config.what_to_show,
                 use_rth=self._config.use_rth,
@@ -232,6 +271,7 @@ class HistoricalDownloader:
             if self._storage.is_request_complete(key):
                 skipped += 1
                 cursor = previous_cursor
+                newest_session = False
                 continue
             try:
                 bars = self._request_bars_with_retry(ib_contract, key)
@@ -240,6 +280,7 @@ class HistoricalDownloader:
                     self._storage.complete_request(key, 0)
                     completed += 1
                     cursor = previous_cursor
+                    newest_session = False
                     continue
                 terminal_reason = str(exc)
                 LOGGER.error("%s: stopping after %s", contract.local_symbol, exc)
@@ -248,21 +289,18 @@ class HistoricalDownloader:
                 terminal_reason = str(exc)
                 LOGGER.error("%s: stopping after timeout: %s", contract.local_symbol, exc)
                 break
-            bounded = self._within_bounds(
-                bars,
-                lower_bound,
-                min(cursor, upper_bound),
-            )
+            bounded = self._within_bounds(bars, lower_bound, request_filter_end)
             written += self._storage.write_bars(contract, bounded)
             self._storage.complete_request(key, len(bars))
             completed += 1
             LOGGER.info(
                 "%s: request ending %s returned %d bars",
                 contract.local_symbol,
-                cursor.date().isoformat(),
+                request_end.date().isoformat(),
                 len(bars),
             )
             cursor = previous_cursor
+            newest_session = False
 
         coverage = self._storage.coverage(contract.con_id)
         return DownloadResult(
@@ -274,6 +312,54 @@ class HistoricalDownloader:
             latest_bar=coverage.latest,
             terminal_reason=terminal_reason,
         )
+
+    def _iter_expected_keys(
+        self,
+        contract: FuturesContract,
+        upper_bound: datetime,
+        lower_bound: datetime,
+    ) -> Iterable[RequestKey]:
+        """Yield the per-session request keys covering a contract's range."""
+        cursor = self._initial_session_close(contract, upper_bound)
+        while cursor > lower_bound:
+            previous_cursor = self._previous_session_close(contract, cursor)
+            yield RequestKey(
+                con_id=contract.con_id,
+                end=cursor,
+                filter_start=max(lower_bound, previous_cursor),
+                filter_end=min(cursor, upper_bound),
+                duration=self._config.duration,
+                bar_size=self._config.bar_size,
+                what_to_show=self._config.what_to_show,
+                use_rth=self._config.use_rth,
+            )
+            cursor = previous_cursor
+
+    def _is_expired_and_complete(
+        self,
+        contract: FuturesContract,
+        effective_end: datetime,
+        lower_bound: datetime,
+        upper_bound: datetime,
+    ) -> bool:
+        """Return whether an expired contract was already fully downloaded.
+
+        A contract is only considered complete when every session request key
+        across its range is persisted as complete (including verified-empty
+        sessions) and it has cached bars, so an expired but never-downloaded
+        contract is never skipped.
+        """
+        if contract.expiry > effective_end:
+            return False
+        coverage = self._storage.coverage(contract.con_id)
+        if coverage.latest is None:
+            return False
+        keys = list(
+            self._iter_expected_keys(contract, upper_bound, lower_bound)
+        )
+        if not keys:
+            return False
+        return all(self._storage.is_request_complete(key) for key in keys)
 
     def _previous_quarter_expiry(self, contract: FuturesContract) -> datetime:
         """Return the prior quarterly contract's standard expiration."""
@@ -428,3 +514,8 @@ class HistoricalDownloader:
             for bar in bars
             if lower_bound <= bar.timestamp < upper_bound
         ]
+
+    def _format_duration(self, span: timedelta) -> str:
+        """Format an IBKR duration string for an intraday gap request."""
+        seconds = max(int(span.total_seconds()), 60)
+        return f"{seconds} S"

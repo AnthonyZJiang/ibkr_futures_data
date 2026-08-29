@@ -82,6 +82,7 @@ class HistoricalStorage:
         self._raw_root = self._root / "raw"
         self._raw_root.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(self._root / "checkpoints.sqlite3")
+        self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA synchronous=FULL")
         self._create_schema()
@@ -123,6 +124,75 @@ class HistoricalStorage:
                 contract.trading_class,
                 contract.time_zone_id,
             ),
+        )
+        self._connection.commit()
+
+    def list_contracts(self, symbols: Iterable[str] | None = None) -> list[FuturesContract]:
+        """Return cached contracts, optionally filtered to root symbols.
+
+        Args:
+            symbols: Restrict results to these root symbols (case-insensitive).
+                If omitted, every cached contract is returned.
+
+        Returns:
+            Canonical contracts ordered by symbol then expiration.
+        """
+        if symbols is None:
+            rows = self._connection.execute(
+                "SELECT * FROM contracts ORDER BY symbol, expiry"
+            ).fetchall()
+        else:
+            placeholders = ",".join("?" for _ in symbols)
+            rows = self._connection.execute(
+                f"SELECT * FROM contracts WHERE symbol IN ({placeholders}) "
+                "ORDER BY symbol, expiry",
+                tuple(symbol.upper() for symbol in symbols),
+            ).fetchall()
+        return [
+            FuturesContract(
+                con_id=int(row["con_id"]),
+                symbol=str(row["symbol"]),
+                local_symbol=str(row["local_symbol"]),
+                expiry=datetime.fromisoformat(str(row["expiry"])).astimezone(UTC),
+                exchange=str(row["exchange"]),
+                currency=str(row["currency"]),
+                multiplier=str(row["multiplier"]),
+                trading_class=str(row["trading_class"]),
+                time_zone_id=str(row["time_zone_id"]),
+            )
+            for row in rows
+        ]
+
+    def head(self, con_id: int) -> datetime | None:
+        """Return the persisted earliest-data timestamp for a contract, if any.
+
+        Args:
+            con_id: IBKR contract identifier.
+
+        Returns:
+            The head timestamp recorded the last time it was discovered, or None.
+        """
+        row = self._connection.execute(
+            "SELECT head FROM contract_heads WHERE con_id=?",
+            (con_id,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return datetime.fromisoformat(row[0])
+
+    def store_head(self, con_id: int, head: datetime) -> None:
+        """Persist the earliest-data timestamp for a contract.
+
+        Args:
+            con_id: IBKR contract identifier.
+            head: Earliest available timestamp in UTC.
+        """
+        self._connection.execute(
+            """
+            INSERT INTO contract_heads (con_id, head) VALUES (?, ?)
+            ON CONFLICT(con_id) DO UPDATE SET head=excluded.head
+            """,
+            (con_id, head.astimezone(UTC).isoformat()),
         )
         self._connection.commit()
 
@@ -333,6 +403,11 @@ class HistoricalStorage:
                 bar_count INTEGER NOT NULL,
                 earliest TEXT,
                 latest TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS contract_heads (
+                con_id INTEGER PRIMARY KEY,
+                head TEXT NOT NULL
             );
             """
         )

@@ -11,6 +11,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "ibapi>=9.81.1.post1",
     "pyarrow>=17",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

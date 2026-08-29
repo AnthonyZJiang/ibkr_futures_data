@@ -11,7 +11,7 @@ from pathlib import Path
 from .contracts import ContractDiscovery
 from .downloader import DownloadConfig, HistoricalDownloader, RequestPacer
 from .ibkr_client import IBKRClient, IBKRRequestError
-from .models import DownloadResult
+from .models import DownloadResult, FuturesContract
 from .storage import HistoricalStorage
 
 LOGGER = logging.getLogger(__name__)
@@ -21,6 +21,16 @@ MARKET_DATA_TYPES = {
     "delayed": 3,
     "delayed-frozen": 4,
 }
+
+
+def _group_by_symbol(
+    contracts: Sequence[FuturesContract],
+) -> dict[str, list[FuturesContract]]:
+    """Group cached contracts by upper-cased root symbol."""
+    grouped: dict[str, list[FuturesContract]] = {}
+    for contract in contracts:
+        grouped.setdefault(contract.symbol.upper(), []).append(contract)
+    return grouped
 
 
 class DownloaderApplication:
@@ -58,7 +68,13 @@ class DownloaderApplication:
             client.connect_and_start(options.host, options.port, options.client_id)
             client.set_market_data_type(MARKET_DATA_TYPES[options.market_data])
             discovery = ContractDiscovery(client)
-            contracts = discovery.discover(tuple(options.symbols))
+            cached_contracts = storage.list_contracts(tuple(options.symbols))
+            cached = _group_by_symbol(cached_contracts)
+            contracts = discovery.discover(
+                tuple(options.symbols),
+                cached=cached,
+                refresh=options.refresh_contracts,
+            )
             if not contracts:
                 LOGGER.error("IBKR returned no matching ES/NQ futures contracts")
                 return 2
@@ -129,6 +145,14 @@ class DownloaderApplication:
             "--discover-only",
             action="store_true",
             help="Resolve and record contracts without requesting historical bars",
+        )
+        parser.add_argument(
+            "--refresh-contracts",
+            action="store_true",
+            help=(
+                "Re-query IBKR for all cached contract details instead of "
+                "reusing the database cache"
+            ),
         )
         parser.add_argument(
             "--check",
